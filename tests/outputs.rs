@@ -2,6 +2,10 @@ mod common;
 #[path = "outputs_delivery/mod.rs"]
 mod delivery_tests;
 mod detector;
+#[path = "outputs_runtime_artifact_delivery/mod.rs"]
+mod runtime_artifact_delivery_tests;
+#[path = "outputs_runtime_artifacts/mod.rs"]
+mod runtime_artifact_scan_tests;
 use axum::{
     Json, Router,
     body::Body,
@@ -744,7 +748,7 @@ async fn s3_output_import_quarantine_and_cleanup(pool: PgPool) {
     }
     assert_eq!(data.as_slice(), f.r.data.as_ref());
     scans
-        .report(&scanner, attempt_id(&task), scan_report(&task))
+        .report(&scanner, attempt_id(&task), scan_report(&pool, &task).await)
         .await
         .unwrap();
     common::guardrail(
@@ -835,9 +839,201 @@ async fn scanner(pool: &PgPool, f: &Fixture, version: i32) -> (scan::Profile, Sc
     let who = scan::authenticate(pool, &token).await.unwrap();
     (profile, who, token)
 }
-fn scan_report(v: &Value) -> Report {
+async fn scan_report(pool: &PgPool, v: &Value) -> Report {
+    // Synthetic reports share the authority clock used for claim timestamps.
+    // Host/Docker wall-clock skew must not make a valid fixture predate its claim.
+    let scanned_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(pool)
+        .await
+        .unwrap();
     // Synthetic attestations exercise the gateway contract, not malware/format detection quality.
-    serde_json::from_value(json!({"sha256":v["sha256"],"byte_length":v["byte_length"],"profile_version":v["profile_version"],"engine_revision":v["engine_revision"],"technical":"clean","content":"risk","media_type":"video/mp4","reason_codes":["fixture_risk"],"evidence_sha256":"a".repeat(64),"scanned_at":chrono::Utc::now()})).unwrap()
+    serde_json::from_value(json!({"sha256":v["sha256"],"byte_length":v["byte_length"],"profile_version":v["profile_version"],"engine_revision":v["engine_revision"],"technical":"clean","content":"risk","media_type":"video/mp4","reason_codes":["fixture_risk"],"evidence_sha256":"a".repeat(64),"scanned_at":scanned_at})).unwrap()
+}
+
+async fn delivery_clock_fixture(
+    pool: &PgPool,
+    subject: &str,
+) -> (Fixture, Uuid, brokerrouter::output_delivery::Delivery, Uuid) {
+    // These synthetic scan receipts isolate the final authorization clock. Real
+    // byte/engine certification remains in the dedicated detector tests.
+    // This race needs authenticated bytes, not multi-megabyte crypto work while
+    // the full integration suite is competing for CPU/database connections.
+    let f = setup_data(pool, Bytes::from_static(b"private authority clock fixture")).await;
+    common::provision(pool, &f.who, subject).await;
+    let turn = common::turn(pool, &f.who, subject, 0).await;
+    let job = generate(&f, pool, Some(turn)).await;
+    f.o.tick().await.unwrap();
+    let (profile, actor, _) = scanner(pool, &f, 1).await;
+    let scans = Scans::new(f.o.assets.clone());
+    let assignment = scans.claim(&actor, Uuid::new_v4()).await.unwrap().unwrap();
+    scans
+        .report(
+            &actor,
+            attempt_id(&assignment),
+            scan_report(pool, &assignment).await,
+        )
+        .await
+        .unwrap();
+    common::guardrail(
+        pool,
+        f.who.tenant_id,
+        "content",
+        1,
+        "media_output",
+        json!({"kind":"asset_scan","profile_id":profile.id}),
+    )
+    .await;
+    let delivery = brokerrouter::output_delivery::Delivery::new(f.o.assets.clone());
+    let approval = common::approval_id(&delivery.check(&f.who, job).await.unwrap());
+    (f, job, delivery, approval)
+}
+
+async fn delay_delivery_audit(pool: &PgPool, action: &str, deadline_table: &str) {
+    // Static fixture inputs only. A nontransactional sequence proves the audit
+    // was reached, even when the correct terminal check rolls its INSERT back.
+    assert!(matches!(
+        action,
+        "output.chunk_served" | "output.review_chunk_served"
+    ));
+    assert!(matches!(deadline_table, "guardrail_grants" | "approvals"));
+    sqlx::raw_sql(&format!(
+        "CREATE SEQUENCE fixture_delivery_audit_count;
+         CREATE FUNCTION fixture_delay_delivery_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+         DECLARE deadline timestamptz;
+         BEGIN
+           IF NEW.action='{action}' THEN
+             PERFORM nextval('fixture_delivery_audit_count');
+             SELECT max(expires_at) INTO deadline FROM {deadline_table} WHERE tenant_id=NEW.tenant_id;
+             PERFORM pg_sleep(GREATEST(0,extract(epoch FROM deadline-clock_timestamp()))+0.05);
+           END IF;
+           RETURN NEW;
+         END;
+         $$;
+         CREATE TRIGGER fixture_delay_delivery_audit BEFORE INSERT ON audit_events
+           FOR EACH ROW EXECUTE FUNCTION fixture_delay_delivery_audit();"
+    ))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn output_delivery_grant_expiry_during_audit_never_returns_private_bytes(pool: PgPool) {
+    let (f, job, delivery, approval) = delivery_clock_fixture(&pool, "delivery-clock").await;
+    common::decide(
+        &pool,
+        "delivery-clock",
+        approval,
+        common::approve(&["content"]),
+    )
+    .await
+    .unwrap();
+    delay_delivery_audit(&pool, "output.chunk_served", "guardrail_grants").await;
+    // Only the migration-owner clock fixture can shorten this immutable grant.
+    // The turn/asset/scan remain live, so the regression tests the used grant.
+    sqlx::raw_sql(
+        "ALTER TABLE guardrail_grants DISABLE TRIGGER grant_immutable;
+        UPDATE guardrail_grants SET expires_at=clock_timestamp()+interval '2 seconds';
+        ALTER TABLE guardrail_grants ENABLE TRIGGER grant_immutable;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let result = delivery.chunk(&f.who, job, 0).await;
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT is_called FROM fixture_delivery_audit_count")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT last_value FROM fixture_delivery_audit_count")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+    eprintln!(
+        "grant_clock_probe: returned_private_bytes={}",
+        result.is_ok()
+    );
+    assert!(matches!(result, Err(Error::PolicyChanged)));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM audit_events WHERE action='output.chunk_served'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        0
+    );
+    assert_eq!(f.r.posts.load(Ordering::SeqCst), 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn output_delivery_pending_review_expiry_during_audit_never_returns_private_bytes(
+    pool: PgPool,
+) {
+    let (f, job, delivery, approval) = delivery_clock_fixture(&pool, "review-clock").await;
+    let human = common::proof(&pool, "review-clock", "/review", &json!({})).await;
+    delay_delivery_audit(&pool, "output.review_chunk_served", "approvals").await;
+    // Pending approval deadlines are shortened only in this isolated owner fixture.
+    sqlx::query(
+        "UPDATE approvals SET expires_at=clock_timestamp()+interval '2 seconds' WHERE id=$1",
+    )
+    .bind(approval)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let result = delivery.review_chunk(&human, approval, 0).await;
+    eprintln!(
+        "review_clock_probe: release_outcome={}",
+        match &result {
+            Ok(_) => "ready",
+            Err(Error::NotFound) => "not_found",
+            Err(Error::ResultUnavailable) => "result_unavailable",
+            Err(Error::HumanUnauthorized) => "human_unauthorized",
+            Err(Error::PolicyChanged) => "policy_changed",
+            Err(_) => "other_error",
+        }
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT is_called FROM fixture_delivery_audit_count")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT last_value FROM fixture_delivery_audit_count")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+    eprintln!(
+        "review_clock_probe: returned_private_bytes={}",
+        result.is_ok()
+    );
+    assert!(matches!(result, Err(Error::ResultUnavailable)));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM audit_events WHERE action='output.review_chunk_served'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        0
+    );
+    assert_eq!(f.r.posts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT state FROM approvals WHERE id=$1")
+            .bind(approval)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        "pending"
+    );
+    assert!(delivery.manifest(&f.who, job).await.is_err());
 }
 fn attempt_id(v: &Value) -> Uuid {
     serde_json::from_value(v["attempt_id"].clone()).unwrap()
@@ -874,7 +1070,7 @@ async fn scanner_claim_read_receipt_is_durable_and_never_grants_delivery(pool: P
     }
     assert_eq!(bytes.as_slice(), f.r.data.as_ref());
     assert_eq!(common::hex(&store::hash(&bytes)), v["sha256"]);
-    let report = scan_report(&v);
+    let report = scan_report(&pool, &v).await;
     let done = s.report(&who, id, report.clone()).await.unwrap();
     assert_eq!(done["state"], "complete");
     assert_eq!(done["delivery"], "not_released");
@@ -956,7 +1152,11 @@ async fn scanner_stale_owner_cannot_read_renew_or_publish_and_retries_are_bounde
     assert_eq!(second["scan_id"], first["scan_id"]);
     assert!(s.chunk(&who, old, 0).await.is_err());
     assert!(s.renew(&who, old).await.is_err());
-    assert!(s.report(&who, old, scan_report(&first)).await.is_err());
+    assert!(
+        s.report(&who, old, scan_report(&pool, &first).await)
+            .await
+            .is_err()
+    );
     expire_scan_attempt(&pool, attempt_id(&second)).await;
     let third = s.claim(&who, Uuid::new_v4()).await.unwrap().unwrap();
     expire_scan_attempt(&pool, attempt_id(&third)).await;
@@ -991,7 +1191,7 @@ async fn scanner_receipt_must_bind_exact_bytes_profile_revision_and_strict_outco
         ("reason_codes", json!(["untrusted text, not code"])),
         ("scanned_at", json!("2000-01-01T00:00:00Z")),
     ] {
-        let mut data = serde_json::to_value(scan_report(&v)).unwrap();
+        let mut data = serde_json::to_value(scan_report(&pool, &v).await).unwrap();
         data[field] = value;
         assert!(
             s.report(&who, id, serde_json::from_value(data).unwrap())
@@ -1000,7 +1200,7 @@ async fn scanner_receipt_must_bind_exact_bytes_profile_revision_and_strict_outco
             "{field}"
         );
     }
-    let mut r = scan_report(&v);
+    let mut r = scan_report(&pool, &v).await;
     r.technical = scan::Technical::Unsafe;
     assert!(s.report(&who, id, r.clone()).await.is_err());
     r.content = scan::Content::Unknown;
@@ -1009,7 +1209,7 @@ async fn scanner_receipt_must_bind_exact_bytes_profile_revision_and_strict_outco
     assert_eq!(done["report"]["technical"], "unsafe");
     r.reason_codes = vec!["other".into()];
     assert!(matches!(s.report(&who, id, r).await, Err(Error::Conflict)));
-    let mut bad = serde_json::to_value(scan_report(&v)).unwrap();
+    let mut bad = serde_json::to_value(scan_report(&pool, &v).await).unwrap();
     bad["approved"] = json!(true);
     assert!(serde_json::from_value::<Report>(bad).is_err());
     assert!(
@@ -1070,7 +1270,7 @@ async fn scanner_credential_rotation_and_profile_upgrade_fence_prior_work(pool: 
     assert_eq!(latest["profile_version"], 2);
     assert_ne!(latest["scan_id"], new["scan_id"]);
     assert!(
-        s.report(&who3, attempt_id(&latest), scan_report(&new))
+        s.report(&who3, attempt_id(&latest), scan_report(&pool, &new).await)
             .await
             .is_err()
     );
@@ -1116,7 +1316,11 @@ async fn scanner_cancellation_key_and_turn_revocation_stop_reads_and_keep_model_
             }
         }
         assert!(s.chunk(&who, id, 1).await.is_err());
-        assert!(s.report(&who, id, scan_report(&v)).await.is_err());
+        assert!(
+            s.report(&who, id, scan_report(&pool, &v).await)
+                .await
+                .is_err()
+        );
         s.maintain().await.unwrap();
         assert_eq!(
             sqlx::query_scalar::<_, String>("SELECT state FROM output_scans WHERE id=$1")
@@ -1138,7 +1342,7 @@ async fn scanner_report_transaction_failure_recovers_without_new_generation(pool
     let (_, who, _) = scanner(&pool, &f, 1).await;
     let s = Scans::new(f.o.assets.clone());
     let v = s.claim(&who, Uuid::new_v4()).await.unwrap().unwrap();
-    let r = scan_report(&v);
+    let r = scan_report(&pool, &v).await;
     sqlx::raw_sql("CREATE FUNCTION fail_scan_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.action='output_scan.report_recorded' THEN RAISE EXCEPTION 'injected'; END IF; RETURN NEW; END; $$; CREATE TRIGGER injected_scan BEFORE INSERT ON audit_events FOR EACH ROW EXECUTE FUNCTION fail_scan_audit();").execute(&pool).await.unwrap();
     assert!(s.report(&who, attempt_id(&v), r.clone()).await.is_err());
     assert_eq!(
@@ -1204,7 +1408,7 @@ async fn scanner_actual_database_role_cannot_read_inputs_change_money_or_approve
     let v = s.claim(&who, Uuid::new_v4()).await.unwrap().unwrap();
     s.chunk(&who, attempt_id(&v), 0).await.unwrap();
     s.renew(&who, attempt_id(&v)).await.unwrap();
-    s.report(&who, attempt_id(&v), scan_report(&v))
+    s.report(&who, attempt_id(&v), scan_report(&pool, &v).await)
         .await
         .unwrap();
     assert_eq!(
@@ -1307,7 +1511,7 @@ async fn scanner_http_auth_scope_and_binary_boundary_are_enforced(pool: PgPool) 
     assert_eq!(r.bytes().await.unwrap(), f.r.data.slice(..CHUNK_BYTES));
     assert!(s.chunk(&who, id, -1).await.is_err());
     assert!(s.chunk(&who, id, 999).await.is_err());
-    let mut r = serde_json::to_value(scan_report(&v)).unwrap();
+    let mut r = serde_json::to_value(scan_report(&pool, &v).await).unwrap();
     r["approved"] = json!(true);
     assert_eq!(
         client

@@ -31,6 +31,8 @@ enum Reply {
     Tool,
     ToolRoundtrip,
     Stream,
+    StreamTiny,
+    StreamLarge,
     StreamBroken,
     StreamNoUsage,
     Judge(&'static str),
@@ -82,12 +84,17 @@ async fn mock(
     match state.reply {
         Reply::Http(status)=>(StatusCode::from_u16(status).unwrap(),[("location","http://127.0.0.1:9/secret")],"not a billable-success response").into_response(),
         Reply::Embedding=>Json(json!({"object":"list","model":"upstream","data":[{"object":"embedding","index":0,"embedding":[0.1,0.2,0.3]}],"usage":{"prompt_tokens":3,"total_tokens":3}})).into_response(),
-        reply @ (Reply::Stream | Reply::StreamBroken | Reply::StreamNoUsage) => {
+        reply @ (Reply::Stream | Reply::StreamTiny | Reply::StreamLarge | Reply::StreamBroken | Reply::StreamNoUsage) => {
+            let answer = if matches!(reply, Reply::StreamLarge) { "x".repeat(300_000) } else { "private answer".into() };
             let mut events = vec![
                 json!({"id":"chatcmpl-stream","object":"chat.completion.chunk","created":1,"model":"upstream","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null,"logprobs":null}],"usage":null}),
-                json!({"id":"chatcmpl-stream","object":"chat.completion.chunk","created":1,"model":"upstream","choices":[{"index":0,"delta":{"content":"private answer"},"finish_reason":null,"logprobs":null}],"usage":null}),
+                json!({"id":"chatcmpl-stream","object":"chat.completion.chunk","created":1,"model":"upstream","choices":[{"index":0,"delta":{"content":answer},"finish_reason":null,"logprobs":null}],"usage":null}),
                 json!({"id":"chatcmpl-stream","object":"chat.completion.chunk","created":1,"model":"upstream","choices":[{"index":0,"delta":{},"finish_reason":"stop","logprobs":null}],"usage":null}),
             ];
+            if matches!(reply, Reply::StreamTiny) {
+                events[0]["choices"][0]["delta"]["content"] = events[1]["choices"][0]["delta"]["content"].clone();
+                events.remove(1);
+            }
             if !matches!(reply, Reply::StreamNoUsage) {
                 events.push(json!({"id":"chatcmpl-stream","object":"chat.completion.chunk","created":1,"model":"upstream","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}));
             }
@@ -1602,6 +1609,44 @@ async fn sse_stream_settles_before_done_and_replays_without_provider_call(pool: 
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn sse_large_event_and_replay_cross_bounded_frames(pool: PgPool) {
+    let upstream = Mock::start(Reply::StreamLarge).await;
+    let (who, key, endpoint) = setup(&pool, "chat", &upstream.url).await;
+    sqlx::query("UPDATE endpoints SET supports_streaming=true WHERE id=$1")
+        .bind(endpoint.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let app = api::gateway_router(gateway(pool.clone(), 5));
+    for _ in 0..2 {
+        let response = app
+            .clone()
+            .oneshot(request(
+                &key,
+                "large-stream-replay",
+                streaming_chat(),
+                "/v1/chat/completions",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert!(
+            String::from_utf8(body.to_vec())
+                .unwrap()
+                .contains(&"x".repeat(300_000))
+        );
+        assert!(body.ends_with(b"data: [DONE]\n\n"));
+    }
+    assert_eq!(upstream.count(), 1);
+    assert_eq!(sqlx::query_scalar::<_, String>("SELECT status FROM requests WHERE tenant_id=$1 AND idempotency_key='large-stream-replay'")
+        .bind(who.tenant_id).fetch_one(&pool).await.unwrap(), "succeeded");
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn client_disconnect_does_not_cancel_stream_settlement(pool: PgPool) {
     let upstream = Mock::start(Reply::Stream).await;
     let (who, _, endpoint) = setup(&pool, "chat", &upstream.url).await;
@@ -1616,7 +1661,7 @@ async fn client_disconnect_does_not_cancel_stream_settlement(pool: PgPool) {
         .await
         .unwrap();
     let id = session.id;
-    drop(session.receiver);
+    drop(session);
     for _ in 0..100 {
         let state: String = sqlx::query_scalar("SELECT status FROM requests WHERE id=$1")
             .bind(id)
@@ -1639,8 +1684,100 @@ async fn client_disconnect_does_not_cancel_stream_settlement(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn stalled_stream_keeps_delivery_slot_after_upstream_settles(pool: PgPool) {
+    let upstream = Mock::start(Reply::StreamTiny).await;
+    let (who, _, endpoint) = setup(&pool, "chat", &upstream.url).await;
+    sqlx::query("UPDATE endpoints SET supports_streaming=true WHERE id=$1")
+        .bind(endpoint.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let g = Gateway::new(
+        pool.clone(),
+        ResultCipher::new(
+            "fixture-v1".into(),
+            HashMap::from([("fixture-v1".into(), "11".repeat(32))]),
+        )
+        .unwrap(),
+        HashMap::from([("FIXTURE_PROVIDER_KEY".into(), "fake-provider-secret".into())]),
+        4,
+        5,
+        60,
+    )
+    .unwrap();
+    let session = g
+        .execute_stream_in_turn(&who, "stalled-first", streaming_chat(), None)
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        let state: String = sqlx::query_scalar("SELECT status FROM requests WHERE id=$1")
+            .bind(session.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        if state == "succeeded" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT status FROM requests WHERE id=$1")
+            .bind(session.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        "succeeded"
+    );
+    // The upstream has finished. A fully buffered but unread response must
+    // still consume its connection slot after the short send timeout elapsed.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for ordinal in 0..20 {
+        assert!(matches!(
+            g.execute_stream_in_turn(&who, &format!("stalled-{ordinal}"), streaming_chat(), None)
+                .await,
+            Err(Error::Busy)
+        ));
+    }
+    let requests: i64 = sqlx::query_scalar("SELECT count(*) FROM requests WHERE tenant_id=$1")
+        .bind(who.tenant_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(requests, 1);
+    drop(session);
+    for _ in 0..100 {
+        match g
+            .execute_stream_in_turn(&who, "stalled-first", streaming_chat(), None)
+            .await
+        {
+            Ok(mut replay) => {
+                let mut data = Vec::new();
+                while let Some(bytes) = replay.next().await {
+                    data.extend_from_slice(&bytes);
+                }
+                assert!(
+                    String::from_utf8(data)
+                        .unwrap()
+                        .ends_with("data: [DONE]\n\n")
+                );
+                assert_eq!(upstream.count(), 1);
+                return;
+            }
+            Err(Error::Busy) => tokio::time::sleep(Duration::from_millis(10)).await,
+            other => panic!("unexpected replay result: {}", other.err().unwrap()),
+        }
+    }
+    panic!("delivery slot was not released after disconnect");
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn incomplete_sse_is_unknown_and_never_emits_done(pool: PgPool) {
-    for reply in [Reply::StreamBroken, Reply::StreamNoUsage] {
+    for (reply, include_usage) in [
+        (Reply::StreamBroken, true),
+        (Reply::StreamNoUsage, true),
+        (Reply::StreamBroken, false),
+        (Reply::StreamNoUsage, false),
+    ] {
         let upstream = Mock::start(reply).await;
         let (who, key, endpoint) = setup(&pool, "chat", &upstream.url).await;
         sqlx::query("UPDATE endpoints SET supports_streaming=true WHERE id=$1")
@@ -1650,13 +1787,12 @@ async fn incomplete_sse_is_unknown_and_never_emits_done(pool: PgPool) {
             .unwrap();
         let app = api::gateway_router(gateway(pool.clone(), 5));
         let idem = Uuid::new_v4().to_string();
+        let mut request_body = streaming_chat();
+        if !include_usage {
+            request_body["stream_options"] = json!({"include_usage":false});
+        }
         let response = app
-            .oneshot(request(
-                &key,
-                &idem,
-                streaming_chat(),
-                "/v1/chat/completions",
-            ))
+            .oneshot(request(&key, &idem, request_body, "/v1/chat/completions"))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -1682,6 +1818,20 @@ async fn incomplete_sse_is_unknown_and_never_emits_done(pool: PgPool) {
             "submission_unknown"
         );
         assert_eq!(upstream.count(), 1);
+        assert_eq!(
+            upstream.state.received.lock().unwrap()[0]["body"]["stream_options"],
+            json!({"include_usage":true})
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM ledger_entries WHERE tenant_id=$1 AND kind='finalize'",
+            )
+            .bind(who.tenant_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+            0
+        );
     }
 }
 
@@ -2017,4 +2167,166 @@ async fn output_rejection_destroys_result_without_reversing_real_charge(pool: Pg
             .await
             .unwrap();
     assert!(stored.is_none());
+}
+
+#[test]
+fn stream_options_accepts_usage_only_for_streaming() {
+    for option in [
+        json!({"include_usage":true}),
+        json!({"include_usage":false}),
+        json!({}),
+        Value::Null,
+    ] {
+        let mut body = streaming_chat();
+        body["stream_options"] = option.clone();
+        let validated = brokerrouter::protocol::validate(body, "chat").unwrap();
+        assert_eq!(validated.body["stream_options"], option);
+    }
+    for option in [
+        json!({"include_usage":null}),
+        json!({"include_usage":"true"}),
+        json!({"include_usage":1}),
+        json!({"include_usage":true,"unknown":false}),
+        json!({"include_obfuscation":false}),
+        json!([]),
+        json!(false),
+    ] {
+        let mut body = streaming_chat();
+        body["stream_options"] = option;
+        assert!(matches!(
+            brokerrouter::protocol::validate(body, "chat"),
+            Err(Error::Invalid(_))
+        ));
+    }
+    let mut nonstream = chat();
+    nonstream["stream_options"] = json!({"include_usage":true});
+    assert!(matches!(
+        brokerrouter::protocol::validate(nonstream, "chat"),
+        Err(Error::Invalid(_))
+    ));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn sse_stream_options_preserves_usage_choice_on_live_and_replay(pool: PgPool) {
+    let upstream = Mock::start(Reply::Stream).await;
+    let (who, key, endpoint) = setup(&pool, "chat", &upstream.url).await;
+    sqlx::query("UPDATE endpoints SET supports_streaming=true,supports_tools=true WHERE id=$1")
+        .bind(endpoint.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let app = api::gateway_router(gateway(pool.clone(), 5));
+    for (ordinal, (option, include_usage)) in [
+        (json!({"include_usage":true}), true),
+        (json!({"include_usage":false}), false),
+        (json!({}), false),
+        (Value::Null, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut body = streaming_chat();
+        body["stream_options"] = option;
+        body["tools"] = json!([{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{}}}}]);
+        let idem = format!("stream-options-{ordinal}");
+        for _ in 0..2 {
+            let response = app
+                .clone()
+                .oneshot(request(&key, &idem, body.clone(), "/v1/chat/completions"))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(response.headers().contains_key("x-brokerrouter-request-id"));
+            let text = String::from_utf8(
+                http_body_util::BodyExt::collect(response.into_body())
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(text.contains("private answer"));
+            assert!(text.ends_with("data: [DONE]\n\n"));
+            let chunks: Vec<Value> = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter(|line| *line != "[DONE]")
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(
+                chunks
+                    .iter()
+                    .filter(|chunk| !chunk["usage"].is_null())
+                    .count(),
+                usize::from(include_usage)
+            );
+            assert_eq!(
+                chunks
+                    .iter()
+                    .filter(|chunk| chunk["choices"] == json!([]))
+                    .count(),
+                usize::from(include_usage)
+            );
+            assert!(chunks.iter().all(|chunk| chunk["model"] == "logical/model"));
+        }
+        assert_eq!(upstream.count(), ordinal + 1);
+        let settled: (String, i64, i64) = sqlx::query_as("SELECT status,final_micros,(SELECT count(*) FROM ledger_entries WHERE request_id=requests.id AND kind='finalize') FROM requests WHERE tenant_id=$1 AND idempotency_key=$2")
+            .bind(who.tenant_id).bind(&idem).fetch_one(&pool).await.unwrap();
+        assert_eq!(settled, ("succeeded".into(), 7, 1));
+    }
+    let sent = upstream.state.received.lock().unwrap();
+    assert!(
+        sent.iter()
+            .all(|call| call["body"]["stream_options"] == json!({"include_usage":true}))
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn invalid_stream_options_create_no_billable_facts(pool: PgPool) {
+    let upstream = Mock::start(Reply::Stream).await;
+    let (who, key, _) = setup(&pool, "chat", &upstream.url).await;
+    let app = api::gateway_router(gateway(pool.clone(), 5));
+    let mut requests = Vec::new();
+    for option in [
+        json!({"include_usage":"true"}),
+        json!({"include_usage":null}),
+        json!({"include_usage":true,"unknown":false}),
+        json!({"include_obfuscation":false}),
+        json!([]),
+        json!(false),
+    ] {
+        let mut body = streaming_chat();
+        body["stream_options"] = option;
+        requests.push(body);
+    }
+    let mut nonstream = chat();
+    nonstream["stream_options"] = json!({"include_usage":true});
+    requests.push(nonstream);
+    for (ordinal, body) in requests.into_iter().enumerate() {
+        let response = app
+            .clone()
+            .oneshot(request(
+                &key,
+                &format!("bad-stream-options-{ordinal}"),
+                body,
+                "/v1/chat/completions",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            json_body(response).await["error"]["code"],
+            "invalid_request"
+        );
+    }
+    assert_eq!(upstream.count(), 0);
+    for table in ["requests", "attempts", "ledger_entries"] {
+        let count: i64 =
+            sqlx::query_scalar(&format!("SELECT count(*) FROM {table} WHERE tenant_id=$1"))
+                .bind(who.tenant_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
+    }
 }

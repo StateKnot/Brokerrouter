@@ -76,6 +76,9 @@ enum Command {
     ServeOutputDelivery {
         #[arg(long, default_value = "127.0.0.1:8085")]
         bind: SocketAddr,
+        /// Serve only scanned native artifacts with the independent read purpose.
+        #[arg(long)]
+        runtime_output: bool,
     },
     ServeOutputScans {
         #[arg(long, default_value = "127.0.0.1:8084")]
@@ -152,6 +155,9 @@ enum Command {
     ServeAssets {
         #[arg(long, default_value = "127.0.0.1:8082")]
         bind: SocketAddr,
+        /// Serve only private native tool output capture with its isolated DB role.
+        #[arg(long)]
+        runtime_output: bool,
     },
     AssetQuotaSet {
         #[arg(long)]
@@ -260,6 +266,10 @@ enum Command {
     },
     McpWorker {
         #[arg(long, default_value_t = 2)]
+        concurrency: usize,
+    },
+    McpJudgeWorker {
+        #[arg(long, default_value_t = 4)]
         concurrency: usize,
     },
     McpToolsList {
@@ -505,19 +515,30 @@ async fn main() -> anyhow::Result<()> {
             .await?;
             println!("Console permission saved");
         }
-        Command::ServeOutputDelivery { bind } => {
+        Command::ServeOutputDelivery {
+            bind,
+            runtime_output,
+        } => {
             brokerrouter::check_schema(&pool).await?;
-            let service = brokerrouter::output_delivery_api::Service {
-                delivery: brokerrouter::output_delivery::Delivery::new(
-                    brokerrouter::assets::Assets::from_env(pool.clone())?,
-                ),
-                verifier: std::sync::Arc::new(brokerrouter::human::Verifier::from_env()?),
+            let assets = brokerrouter::assets::Assets::from_env(pool.clone())?;
+            let router = if runtime_output {
+                brokerrouter::runtime_artifact_delivery_api::router(
+                    brokerrouter::runtime_artifact_delivery::Delivery::new(assets.clone()),
+                )
+            } else {
+                brokerrouter::output_delivery_api::router(
+                    brokerrouter::output_delivery_api::Service {
+                        delivery: brokerrouter::output_delivery::Delivery::new(assets.clone()),
+                        verifier: std::sync::Arc::new(brokerrouter::human::Verifier::from_env()?),
+                    },
+                )
             };
             let listener = tokio::net::TcpListener::bind(bind).await?;
             tracing::info!(address=%bind,"current-turn output delivery listening; human decisions remain on the separate control service");
-            axum::serve(listener, brokerrouter::output_delivery_api::router(service))
+            axum::serve(listener, router)
                 .with_graceful_shutdown(shutdown())
                 .await?;
+            assets.drain().await;
         }
         Command::OutputScanProfilePublish { file } => {
             brokerrouter::output_scans::publish(
@@ -775,6 +796,46 @@ async fn main() -> anyhow::Result<()> {
                 anyhow::bail!("MCP worker exited unexpectedly");
             }
         }
+        Command::McpJudgeWorker { concurrency } => {
+            if !(1..=16).contains(&concurrency) {
+                anyhow::bail!("MCP judge worker concurrency must be 1..16");
+            }
+            brokerrouter::check_schema(&pool).await?;
+            let gateway = brokerrouter::gateway::Gateway::from_env(pool.clone()).await?;
+            let worker = brokerrouter::McpJudgeWorker::new(gateway.clone());
+            let stop = tokio_util::sync::CancellationToken::new();
+            let mut workers = tokio::task::JoinSet::new();
+            for _ in 0..concurrency {
+                let (worker, stop) = (worker.clone(), stop.clone());
+                workers.spawn(async move {
+                    while !stop.is_cancelled() {
+                        let idle = match worker.tick().await {
+                            Ok(processed) => !processed,
+                            Err(error) => {
+                                tracing::error!(error=%error,"MCP semantic worker pass failed; durable state retained");
+                                true
+                            }
+                        };
+                        if idle {
+                            tokio::select! {
+                                _ = stop.cancelled() => break,
+                                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                            }
+                        }
+                    }
+                });
+            }
+            let failed = tokio::select! {
+                _ = shutdown() => false,
+                _ = workers.join_next() => true,
+            };
+            stop.cancel();
+            while workers.join_next().await.is_some() {}
+            gateway.drain().await;
+            if failed {
+                anyhow::bail!("MCP semantic worker exited unexpectedly");
+            }
+        }
         Command::McpToolsList { tenant, server } => {
             brokerrouter::check_schema(&pool).await?;
             println!(
@@ -1027,22 +1088,44 @@ async fn main() -> anyhow::Result<()> {
         Command::AssetQuotaSet { tenant, key, bytes } => {
             brokerrouter::assets::set_quota(&pool, tenant, key, bytes).await?;
         }
-        Command::ServeAssets { bind } => {
+        Command::ServeAssets {
+            bind,
+            runtime_output,
+        } => {
             brokerrouter::check_schema(&pool).await?;
             let assets = brokerrouter::assets::Assets::from_env(pool.clone())?;
+            let artifacts = if runtime_output {
+                Some(brokerrouter::runtime_artifacts::RuntimeArtifacts::new(
+                    assets.clone(),
+                    brokerrouter::cipher::ResultCipher::from_env()?,
+                ))
+            } else {
+                None
+            };
             let worker = assets.clone();
+            let artifact_worker = artifacts.clone();
             let maintenance = tokio::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
                 loop {
                     interval.tick().await;
-                    if worker.maintain().await.is_err() {
+                    let result = if let Some(artifacts) = &artifact_worker {
+                        artifacts.maintain().await
+                    } else {
+                        worker.maintain().await
+                    };
+                    if result.is_err() {
                         tracing::error!("asset maintenance failed");
                     }
                 }
             });
             let listener = tokio::net::TcpListener::bind(bind).await?;
             tracing::info!(address=%bind,"brokerrouter assets listening");
-            axum::serve(listener, brokerrouter::asset_api::router(assets.clone()))
+            let router = if let Some(artifacts) = artifacts {
+                brokerrouter::runtime_artifact_api::router(artifacts)
+            } else {
+                brokerrouter::asset_api::router(assets.clone())
+            };
+            axum::serve(listener, router)
                 .with_graceful_shutdown(shutdown())
                 .await?;
             assets.drain().await;
@@ -1072,9 +1155,13 @@ async fn main() -> anyhow::Result<()> {
             });
             let listener = tokio::net::TcpListener::bind(bind).await?;
             tracing::info!(address=%bind,"brokerrouter listening");
-            axum::serve(listener, api::gateway_router(gateway.clone()))
-                .with_graceful_shutdown(shutdown())
-                .await?;
+            let listener = brokerrouter::transport::BoundedListener::from_env(listener)?;
+            brokerrouter::transport::serve_h1(
+                listener,
+                api::gateway_router(gateway.clone()),
+                shutdown(),
+            )
+            .await;
             gateway.drain().await;
             maintenance.abort();
         }
